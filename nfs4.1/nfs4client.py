@@ -585,12 +585,16 @@ class SessionRecord(object):
         return res
 
     def update_seq_state(self, res, slot):
+        if not res.resarray:
+            # The server rejected the COMPOUND before SEQUENCE, so the
+            # slot is unchanged (RFC 8881 section 16.2.3, Table 15)
+            return res
         seq_res = res.resarray[0]
         slot.finish_call(seq_res)
         return res
 
     def remove_seq_op(self, res):
-        if res.resarray[0].sr_status == NFS4_OK:
+        if res.resarray and res.resarray[0].sr_status == NFS4_OK:
             # STUB - do some checks
             res.resarray = res.resarray[1:]
         return res
