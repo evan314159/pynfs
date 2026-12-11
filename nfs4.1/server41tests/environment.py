@@ -438,6 +438,22 @@ def makeBadID(stateid):
     bad = stateid4(stateid.seqid , boottime+b"\07\07\07\07\07\07\07\07")
     return bad
 
+def makeBadIDganesha(stateid):
+    """Given a good stateid, makes it bad
+
+    NOTE this looks into server opaque data, thus is very specific
+    to the Ganesha server.  All tests which use this function have
+    the flag 'ganesha'
+    """
+
+    # Ganesha encodes the clientid into the first 64 bits of the 96 bit
+    # other field, and then a 32 bit counter. We set that counter to 0
+    # to simulate a bad stateid.
+
+    clientid = stateid.other[0:8]
+    bad = stateid4(stateid.seqid , clientid+b"\0\0\0\0")
+    return bad
+
 def compareTimes(time1, time2):
     """Compares nfstime4 values
 
