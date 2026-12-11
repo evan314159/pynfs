@@ -8,6 +8,10 @@ import nfs_ops
 op = nfs_ops.NFS4ops()
 import nfs4lib
 import threading
+import functools
+import os
+import time
+from .compat40 import ported40
 
 def _got_deleg(deleg):
     return (deleg.delegation_type != OPEN_DELEGATE_NONE and
@@ -369,7 +373,7 @@ def _retry_on_delay(sess, res, ops):
         res = sess.compound(ops)
     return res
 
-def _testCbGetattr(t, env, change=0, size=0):
+def _testCbGetattr(t, env, change=0, size=0, extra=[], getattrs=1):
     cb = threading.Event()
     cbattrs = {}
     def getattr_post_hook(arg, env, res):
@@ -425,24 +429,37 @@ def _testCbGetattr(t, env, change=0, size=0):
 
     # create a new client session and do a GETATTR
     sess2 = env.c1.new_client_session(b"%s_2" % env.testname(t))
-    ops = [op.putfh(fh), op.getattr(1<<FATTR4_CHANGE | 1<<FATTR4_SIZE |
-                                    1<<FATTR4_TIME_ACCESS | 1<<FATTR4_TIME_MODIFY)]
-    slot = sess2.compound_async(ops)
+    ops = [op.putfh(fh),
+           op.getattr(nfs4lib.list2bitmap([FATTR4_CHANGE, FATTR4_SIZE,
+                                           FATTR4_TIME_ACCESS,
+                                           FATTR4_TIME_MODIFY] + extra))]
+    results = []
+    for i in range(getattrs):
+        cb.clear()
+        slot = sess2.compound_async(ops)
 
-    # wait for the CB_GETATTR
-    completed = cb.wait(2)
-    res = sess2.listen(slot)
-    if completed:
-        res = _retry_on_delay(sess2, res, ops)
+        # wait for the CB_GETATTR
+        completed = cb.wait(2)
+        res = sess2.listen(slot)
+        if completed or i > 0:
+            res = _retry_on_delay(sess2, res, ops)
+        # Only the first GETATTR has to produce a CB_GETATTR.  A server
+        # may answer a later one from what it learned the first time.
+        if i == 0:
+            first_completed = completed
+        if not first_completed or res.status != NFS4_OK:
+            break
+        results.append(res.resarray[-1].obj_attributes)
     res2 = sess1.compound([op.putfh(fh), op.delegreturn(deleg.write.stateid)])
     check(res2)
-    if not completed:
+    if not first_completed:
         fail("CB_GETATTR not received")
     check(res, msg="PUTFH+GETATTR that triggered CB_GETATTR")
-    attrs2 = res.resarray[-1].obj_attributes
     res = close_file(sess1, fh, stateid=stateid)
     check(res)
-    return attrs1, attrs2
+    if getattrs == 1:
+        return attrs1, results[0]
+    return attrs1, results
 
 def testCbGetattrNoChange(t, env):
     """Test CB_GETATTR with no changes
@@ -986,3 +1003,1083 @@ def _deleg_times_truncate_checks(t, env, sess1, fh, stateid, delegstateid):
     if not _time_applied(held[FATTR4_TIME_MODIFY], ts):
         fail(f"delegated time_modify not applied: {held[FATTR4_TIME_MODIFY]} != {ts}")
     _check_stat_same(held, after, "after DELEGRETURN")
+
+def _testDelegBreak(t, env, access, break_ops, before=None):
+    """Get a delegation on a new file with sess1, then send break_ops(fh)
+    from sess2 and check that the delegation is recalled.
+
+    before(sess1, fh, stateid), when given, runs between getting the
+    delegation and sending break_ops, and returns the stateid to close
+    at the end, or None when it has closed the file itself.
+    """
+    recall = threading.Event()
+    def pre_hook(arg, env):
+        recall.stateid = arg.stateid # NOTE this must be done before set()
+        env.notify = recall.set # This is called after compound sent to queue
+    def post_hook(arg, env, res):
+        return res
+    sess1 = env.c1.new_client_session(b"%s_1" % env.testname(t))
+    sess1.client.cb_pre_hook(OP_CB_RECALL, pre_hook)
+    sess1.client.cb_post_hook(OP_CB_RECALL, post_hook)
+    fh, stateid, deleg = __create_file_with_deleg(sess1, env.testname(t), access)
+    if deleg.delegation_type == OPEN_DELEGATE_READ:
+        delegstateid = deleg.read.stateid
+    else:
+        delegstateid = deleg.write.stateid
+    if before is not None:
+        stateid = before(sess1, fh, stateid)
+
+    sess2 = env.c1.new_client_session(b"%s_2" % env.testname(t))
+    slot = sess2.compound_async(break_ops(fh))
+    completed = recall.wait(2)
+    # Getting here means CB_RECALL reply is in the send queue.
+    # Give it a moment to actually be sent
+    env.sleep(.1)
+    res = sess1.compound([op.putfh(fh), op.delegreturn(delegstateid)])
+    check(res)
+    res = sess2.listen(slot)
+    if not completed:
+        fail("delegation not recalled")
+    check(res, [NFS4_OK, NFS4ERR_DELAY])
+    if stateid is not None:
+        res = close_file(sess1, fh, stateid=stateid)
+        check(res)
+    return sess2, res
+
+def testDenyReadOpenRecallsReadDeleg(t, env):
+    """An OPEN that denies reads recalls another client's read delegation
+
+    The holder closes its open first, so it holds only the delegation.
+    RFC 8881 section 18.16.4: for a read delegation, an open is
+    conflicting if "The value of share_deny specifies
+    OPEN4_SHARE_DENY_READ or OPEN4_SHARE_DENY_BOTH", and "the
+    delegation(s) MUST be recalled".
+
+    FLAGS: open deleg all
+    CODE: DELEG33
+    """
+    def close_open(sess1, fh, stateid):
+        res = close_file(sess1, fh, stateid=stateid)
+        check(res)
+        return None
+    def deny_read_open(fh):
+        claim = open_claim4(CLAIM_NULL, env.testname(t))
+        owner = open_owner4(0, b"My Open Owner 2")
+        how = openflag4(OPEN4_NOCREATE)
+        return env.home + [op.open(0, OPEN4_SHARE_ACCESS_READ,
+                                   OPEN4_SHARE_DENY_READ, owner, how, claim),
+                           op.getfh()]
+    sess2, res = _testDelegBreak(t, env, OPEN4_SHARE_ACCESS_READ |
+                                 OPEN4_SHARE_ACCESS_WANT_READ_DELEG,
+                                 deny_read_open, before=close_open)
+    if res.status == NFS4_OK:
+        res = close_file(sess2, res.resarray[-1].object,
+                         stateid=res.resarray[-2].stateid)
+        check(res)
+
+def testSetattrRecallsReadDeleg(t, env):
+    """A SETATTR of time_modify recalls another client's read delegation
+
+    RFC 8881 section 18.30.4: "If the object whose attributes are being
+    changed has a file delegation that is held by a client other than
+    the one doing the SETATTR, the delegation(s) must be recalled".
+    Section 10.4 lets only time_access change under a read delegation.
+
+    FLAGS: setattr deleg all
+    CODE: DELEG34
+    """
+    sess = env.c1.new_client_session(env.testname(t))
+    res = sess.compound(env.home + [op.getattr(1 << FATTR4_SUPPORTED_ATTRS)])
+    check(res)
+    if not res.resarray[-1].obj_attributes[FATTR4_SUPPORTED_ATTRS] & \
+       (1 << FATTR4_TIME_MODIFY_SET):
+        t.fail_support("time_modify_set not supported")
+    def set_mtime(fh):
+        return [op.putfh(fh),
+                op.setattr(env.stateid0, {FATTR4_TIME_MODIFY_SET:
+                                          settime4(SET_TO_SERVER_TIME4)})]
+    _testDelegBreak(t, env, OPEN4_SHARE_ACCESS_READ |
+                    OPEN4_SHARE_ACCESS_WANT_READ_DELEG, set_mtime)
+
+def testLockHolderDelegRecall(t, env):
+    """A conflicting OPEN recalls a read delegation whose holder has a lock
+
+    The delegation holder takes a read lock on the file, then a second
+    client opens the file for writing.  RFC 8881 section 18.16.4: an
+    open with OPEN4_SHARE_ACCESS_WRITE conflicts with a read delegation,
+    and "the delegation(s) MUST be recalled".  The holder's lock does
+    not change that.
+
+    FLAGS: open deleg all
+    CODE: DELEG35
+    """
+    # The holder releases the lock and closes the file at the end, so
+    # lock_file returns None and _testDelegBreak does not close it.
+    state = {}
+    def lock_file(sess1, fh, stateid):
+        otlo = open_to_lock_owner4(0, stateid, 0, lock_owner4(0, b"lock1"))
+        locker = locker4(open_owner=otlo, new_lock_owner=True)
+        res = sess1.compound([op.putfh(fh),
+                              op.lock(READ_LT, False, 0, NFS4_UINT64_MAX,
+                                      locker)])
+        check(res)
+        state.update(sess1=sess1, fh=fh, stateid=stateid,
+                     lock_stateid=res.resarray[-1].lock_stateid)
+        return None
+    def write_open(fh):
+        claim = open_claim4(CLAIM_NULL, env.testname(t))
+        owner = open_owner4(0, b"My Open Owner 2")
+        how = openflag4(OPEN4_NOCREATE)
+        return env.home + [op.open(0, OPEN4_SHARE_ACCESS_WRITE,
+                                   OPEN4_SHARE_DENY_NONE, owner, how, claim),
+                           op.getfh()]
+    sess2, res = _testDelegBreak(t, env, OPEN4_SHARE_ACCESS_READ |
+                                 OPEN4_SHARE_ACCESS_WANT_READ_DELEG,
+                                 write_open, before=lock_file)
+    if res.status == NFS4_OK:
+        res = close_file(sess2, res.resarray[-1].object,
+                         stateid=res.resarray[-2].stateid)
+        check(res)
+    sess1, fh = state['sess1'], state['fh']
+    res = sess1.compound([op.putfh(fh),
+                          op.locku(READ_LT, 0, state['lock_stateid'], 0,
+                                   NFS4_UINT64_MAX)])
+    check(res)
+    res = close_file(sess1, fh, stateid=state['stateid'])
+    check(res)
+
+def testNoDelegWithoutBackchannel(t, env):
+    """No delegation is granted to a client without a backchannel
+
+    The client's only session is created without
+    CREATE_SESSION4_FLAG_CONN_BACK_CHAN, so the server cannot recall a
+    delegation.  RFC 8881 section 10.2: "A server avoids delegating
+    responsibilities until it has determined that the backchannel
+    exists."
+
+    FLAGS: deleg all
+    CODE: DELEG36
+    """
+    c = env.c1.new_client(env.testname(t))
+    sess = c.create_session(flags=0)
+    res = sess.compound([op.reclaim_complete(FALSE)])
+    check(res)
+    access = OPEN4_SHARE_ACCESS_READ | OPEN4_SHARE_ACCESS_WANT_READ_DELEG
+    res = create_file(sess, env.testname(t), access=access)
+    check(res)
+    fh = res.resarray[-1].object
+    stateid = res.resarray[-2].stateid
+    deleg = res.resarray[-2].delegation
+    if not _got_deleg(deleg):
+        # Some servers grant a delegation only on a second open
+        res = open_file(sess, env.testname(t), access=access)
+        check(res)
+        stateid = res.resarray[-2].stateid
+        deleg = res.resarray[-2].delegation
+    if _got_deleg(deleg):
+        if deleg.delegation_type in (OPEN_DELEGATE_READ,
+                                     OPEN_DELEGATE_READ_ATTRS_DELEG):
+            delegstateid = deleg.read.stateid
+        else:
+            delegstateid = deleg.write.stateid
+        res = sess.compound([op.putfh(fh), op.delegreturn(delegstateid)])
+        check(res)
+        fail("Granted a delegation to a client with no backchannel")
+    res = close_file(sess, fh, stateid=stateid)
+    check(res)
+
+def _checkCbGetattrAllAttrs(t, env, change, size):
+    extra = [FATTR4_TYPE, FATTR4_MODE, FATTR4_NUMLINKS, FATTR4_FILEID]
+    attrs1, attrs2 = _testCbGetattr(t, env, change=change, size=size,
+                                    extra=extra)
+    missing = [nfs4lib.bitnum2attr.get(a, str(a)) for a in
+               [FATTR4_CHANGE, FATTR4_SIZE, FATTR4_TIME_MODIFY] + extra
+               if a not in attrs2]
+    # pynfs takes the strictest reading.  RFC 8881 section 5.8.2 lists
+    # mode, numlinks and fileid as RECOMMENDED, so a server need not
+    # support them, and this check does not read supported_attrs.
+    # There is no 4.0 original.
+    if missing:
+        fail("GETATTR after CB_GETATTR did not return %s" % ", ".join(missing))
+
+def testCbGetattrAllAttrsNoChange(t, env):
+    """GETATTR after CB_GETATTR returns every requested attribute
+
+    The holder reports that it has not modified the file.  RFC 8881
+    section 18.7.3: "The server MUST return a value for each attribute
+    that the client requests if the attribute is supported by the server
+    for the target file system."  type, mode, numlinks and fileid are
+    supported by every server that runs the maketree setup.
+
+    FLAGS: deleg all
+    CODE: DELEG37
+    """
+    _checkCbGetattrAllAttrs(t, env, change=0, size=0)
+
+def testCbGetattrAllAttrsWithChange(t, env):
+    """GETATTR after a CB_GETATTR that shows a change returns every attribute
+
+    As DELEG37, but the holder reports that it has modified the file.
+
+    FLAGS: deleg all
+    CODE: DELEG38
+    """
+    _checkCbGetattrAllAttrs(t, env, change=1, size=5)
+
+def testCbGetattrChangeIncreases(t, env):
+    """Each GETATTR of a file modified under a write delegation gets a new change
+
+    A second client sends GETATTR twice.  Both times the holder answers
+    the CB_GETATTR with a change attribute that shows modified data.
+    RFC 8881 section 10.4.3: "the server must assume that the file has
+    been modified yet again, and MUST take care to ensure that the new
+    nsc it constructs and returns is greater than the previous nsc it
+    returned."
+
+    FLAGS: deleg all
+    CODE: DELEG39
+    """
+    attrs1, results = _testCbGetattr(t, env, change=1, size=5, getattrs=2)
+    if len(results) < 2:
+        fail("second GETATTR failed or got no CB_GETATTR")
+    first = results[0][FATTR4_CHANGE]
+    second = results[1][FATTR4_CHANGE]
+    if second <= first:
+        fail("change attribute did not increase: %d then %d" % (first, second))
+
+#
+# Tests ported from nfs4.0/servertests/st_delegation.py.  The tests keep
+# their 4.0 codes, carry the ported40 flag, and run over NFSv4.1 sessions
+# through compat40.  A 4.0 code that this file already uses gets the
+# suffix -40.  These 4.0 tests are not ported:
+# - DELEG1 and DELEG11 recall a read and a write delegation with a
+#   conflicting OPEN.  DELEG1 and DELEG2 of this file do the same.
+# - DELEG3a and DELEG13a answer CB_RECALL with NFS4ERR_RESOURCE, which
+#   NFSv4.1 does not define (RFC 8881 section 15.1).
+# - DELEG6 sends RENEW and DELEG9 sends SETCLIENTID.  NFSv4.1 servers
+#   MUST NOT implement either (RFC 8881 section 15.2).
+#
+
+# The 4.0 client shares one reply unpacker between threads, and _lock
+# keeps _recall from using it during a conflicting operation.  The 4.1
+# client unpacks each reply on its own, and its COMPOUND retries
+# NFS4ERR_DELAY itself, so holding a lock across the conflicting
+# operation would keep _recall from sending DELEGRETURN.  The ported
+# tests use a lock that never blocks.
+class _NoLock(object):
+    def acquire(self):
+        pass
+
+    def release(self):
+        pass
+
+_lock = _NoLock()
+
+# The 4.0 tests talk to a callback server of their own.  c.cb_server
+# counts CB_RECALLs (opcounts), set_cb_recall() names a function to run
+# and a status to return when a recall arrives, and get_recall_res()
+# gives back what the function returned.  The tests tell their client
+# IDs apart by callback_ident (c.cbid).  NFSv4.1 sends callbacks over
+# the session backchannel, and callback_ident "is superfluous in NFSv4.1
+# and MUST be ignored by the client" (RFC 8881 section 2.10.2.1).
+# _CBServer40 offers the 4.0 interface through the 4.1 callback hooks,
+# with hooks for each client ID, and this file's ported40 adds it to c1
+# and c2.
+
+class _Holder40(object):
+    """A client as it was when it got its delegation: COMPOUNDs go to the
+    session of that client ID, which owns the delegation stateid"""
+    def __init__(self, c, sess):
+        self._c = c
+        self._sess = sess
+
+    def compound(self, ops, **kwargs):
+        return self._sess.compound(ops, **kwargs)
+
+    def __getattr__(self, attr):
+        return getattr(self._c, attr)
+
+class _CBServer40(object):
+    """The 4.0 suite's CBServer interface, over the 4.1 callback hooks"""
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.opcounts = {OP_CB_GETATTR: 0, OP_CB_RECALL: 0}
+        self.recall_funct = {}
+        self.recall_return = {}
+        self.recall_res = {}
+
+    def set_cb_recall(self, cbid, funct, ret):
+        with self.lock:
+            self.recall_funct[cbid] = funct
+            self.recall_return[cbid] = ret
+
+    def get_recall_res(self, cbid):
+        with self.lock:
+            return self.recall_res.get(cbid, None)
+
+    def hook(self, c, cbid):
+        """Answer CB_RECALLs to the current client ID of c as cbid"""
+        holder = _Holder40(c, c.sess)
+        def pre_hook(arg, env):
+            with self.lock:
+                self.opcounts[OP_CB_RECALL] += 1
+                funct = self.recall_funct.get(cbid, None)
+                self.recall_funct[cbid] = None
+            if funct is not None:
+                res = funct(holder, arg, cbid)
+                with self.lock:
+                    self.recall_res[cbid] = res
+        def post_hook(arg, env, res):
+            with self.lock:
+                status = self.recall_return.get(cbid, NFS4_OK)
+                self.recall_return[cbid] = NFS4_OK
+            return status
+        c.sess.client.cb_pre_hook(OP_CB_RECALL, pre_hook)
+        c.sess.client.cb_post_hook(OP_CB_RECALL, post_hook)
+
+def _set_recall40(c, method):
+    """Accept the 4.0 set_recall arguments of create_file and open_file"""
+    @functools.wraps(method)
+    def wrapper(*args, set_recall=False, recall_funct=None,
+                recall_return=NFS4_OK, **kwargs):
+        if set_recall:
+            c.cb_server.set_cb_recall(c.cbid, recall_funct, recall_return)
+        return method(*args, **kwargs)
+    return wrapper
+
+def _add_cb_server(c):
+    c.want_deleg = True
+    c.cb_server = _CBServer40()
+    c.cbid = 0
+    init_connection = c.init_connection
+    def init_connection40(id=None, verifier=None, cb_ident=None):
+        res = init_connection(id, verifier, cb_ident)
+        c.cbid += 1
+        c.cb_server.hook(c, c.cbid)
+        return res
+    c.init_connection = init_connection40
+    c.create_file = _set_recall40(c, c.create_file)
+    c.open_file = _set_recall40(c, c.open_file)
+
+def ported40(test, _ported40=ported40):
+    """compat40's ported40, plus the 4.0 callback interface on c1 and c2"""
+    @functools.wraps(test)
+    def with_cb(t, env):
+        _add_cb_server(env.c1)
+        _add_cb_server(env.c2)
+        return test(t, env)
+    return _ported40(with_cb)
+
+class _handle_error(object):
+    def __init__(self, c, res, ops):
+        self.c = c
+        self.res = res
+        self.ops = ops
+
+    def run(self):
+        if self.res.status != NFS4_OK:
+            time.sleep(2)
+            _lock.acquire()
+            try:
+                self.c.compound(self.ops)
+            except Exception as e:
+                print("CALLBACK error in _recall:", e)
+                pass
+            _lock.release()
+
+def _recall(c, thisop, cbid):
+    # Note this will be run in the cb_server thread, not the tester thread
+    ops = [op.putfh(thisop.opcbrecall.fh),
+           op.delegreturn(thisop.opcbrecall.stateid)]
+    _lock.acquire()
+    try:
+        res = c.compound(ops)
+    except Exception as e:
+        print("CALLBACK error in _recall:", e)
+        res = None
+    _lock.release()
+    if res is not None and res.status != NFS4_OK:
+        t_error = _handle_error(c, res, ops)
+        t = threading.Thread(target=t_error.run)
+        t.setDaemon(1)
+        t.start()
+    return res
+
+def _cause_recall(t, env):
+    c = env.c2
+    c.init_connection()
+    sleeptime = 1
+    while 1:
+        # need lock around this to prevent _recall from
+        # calling c.unpacker.reset while open is still unpacking
+        _lock.acquire()
+        res = c.open_file(b'newowner', c.homedir + [t.word()],
+                          access=OPEN4_SHARE_ACCESS_WRITE,
+                          deny=OPEN4_SHARE_DENY_NONE)
+        _lock.release()
+        if res.status == NFS4_OK: break
+        check(res, [NFS4_OK, NFS4ERR_DELAY], "Open which causes recall")
+        env.sleep(sleeptime, 'Got NFS4ERR_DELAY on open')
+    return c.confirm(b'newowner', res)
+
+def _verify_cb_occurred(t, c, count, cbid=None):
+    # The 4.0 original always uses c.cbid.  Under NFSv4.1 a test can call
+    # init_connection() again to send the conflicting operation from a new
+    # client ID, which changes c.cbid, so such a test passes the cbid of
+    # the client ID that held the delegation.
+    if cbid is None:
+        cbid = c.cbid
+    newcount = c.cb_server.opcounts[OP_CB_RECALL]
+    if newcount <= count:
+        t.fail("Recall for callback_ident=%i never occurred" % cbid)
+    res = c.cb_server.get_recall_res(cbid)
+    if res is not None:
+        check(res, msg="DELEGRETURN")
+
+def _get_deleg(t, c, path, funct=None, response=NFS4_OK, write=False,
+               deny=OPEN4_SHARE_DENY_NONE):
+    time.sleep(0.5) # Give server time to check callback path
+    if write:
+        access = OPEN4_SHARE_ACCESS_WRITE
+        deleg = OPEN_DELEGATE_WRITE
+        name = "write delegation"
+    else:
+        access = OPEN4_SHARE_ACCESS_READ
+        deleg = OPEN_DELEGATE_READ
+        name = "read delegation"
+    # Create the file
+    res = c.create_file(t.word(), path, access=access, deny=deny,
+                        set_recall=True, attrs={FATTR4_MODE: 0o666},
+                        recall_funct=funct, recall_return=response)
+    check(res)
+    fh, stateid = c.confirm(t.word(), res)
+    # Check for delegation
+    deleg_info = res.resarray[-2].switch.switch.delegation
+    if deleg_info.delegation_type == deleg:
+        return deleg_info, fh, stateid
+
+    # Try opening the file again
+    res = c.open_file(t.word(), path, access=access, deny=deny,
+                      set_recall=True,
+                      recall_funct=funct, recall_return=response)
+    check(res)
+    fh, stateid = c.confirm(t.word(), res)
+    deleg_info = res.resarray[-2].switch.switch.delegation
+    if deleg_info.delegation_type != deleg:
+        t.pass_warn("Could not get %s" % name)
+    return deleg_info, fh, stateid
+
+def _read_deleg(t, env, funct=None, response=NFS4_OK):
+    """Get and recall a read delegation
+
+    The cb_server will first call funct, then respond with response
+    """
+    c = env.c1
+    count = c.cb_server.opcounts[OP_CB_RECALL]
+    c.init_connection(b'pynfs%i_%s' % (os.getpid(), t.word()), cb_ident=0)
+    _get_deleg(t, c, c.homedir + [t.word()], funct, response)
+    _cause_recall(t, env)
+    _verify_cb_occurred(t, c, count)
+
+def _write_deleg(t, env, funct=None, response=NFS4_OK):
+    """Get and recall a read delegation
+
+    The cb_server will first call funct, then respond with response
+    """
+    c = env.c1
+    count = c.cb_server.opcounts[OP_CB_RECALL]
+    c.init_connection(b'pynfs%i_%s' % (os.getpid(), t.word()), cb_ident=0)
+    _get_deleg(t, c, c.homedir + [t.word()], funct, response, write=True)
+    _cause_recall(t, env)
+    _verify_cb_occurred(t, c, count)
+
+####################################################
+
+@ported40
+def testReadDeleg2(t, env):
+    """DELEGATION test
+
+    Get read delegation, then have conflicting open recall it.
+    Have callback server return OK, but client never sends DELEGRETURN.
+
+    FLAGS: delegations ported40
+    CODE: DELEG2-40
+    """
+    _read_deleg(t, env)
+
+@ported40
+def testReadDeleg3b(t, env):
+    """DELEGATION test
+
+    Get read delegation, then have conflicting open recall it.
+    Have callback server return error.
+
+    FLAGS: delegations ported40
+    CODE: DELEG3b
+    """
+    _read_deleg(t, env, None, NFS4ERR_SERVERFAULT)
+
+@ported40
+def testReadDeleg3c(t, env):
+    """DELEGATION test
+
+    Get read delegation, then have conflicting open recall it.
+    Have callback server return error.
+
+    FLAGS: delegations ported40
+    CODE: DELEG3c
+    """
+    _read_deleg(t, env, None, NFS4ERR_BADXDR)
+
+@ported40
+def testReadDeleg3d(t, env):
+    """DELEGATION test
+
+    Get read delegation, then have conflicting open recall it.
+    Have callback server return error.
+
+    FLAGS: delegations ported40
+    CODE: DELEG3d
+    """
+    _read_deleg(t, env, None, NFS4ERR_BAD_STATEID)
+
+@ported40
+def testReadDeleg3e(t, env):
+    """DELEGATION test
+
+    Get read delegation, then have conflicting open recall it.
+    Have callback server return error.
+
+    FLAGS: delegations ported40
+    CODE: DELEG3e
+    """
+    _read_deleg(t, env, None, NFS4ERR_BADHANDLE)
+
+@ported40
+def testCloseDeleg(t, env, funct=_recall, response=NFS4_OK):
+    """Get a read delegation, close the file, then recall
+
+    Get read delegation, close the file, then have conflicting open recall it.
+    Respond properly and send DELEGRETURN.
+
+    (The cb_server will first call funct, then respond with response)
+
+    FLAGS: delegations ported40
+    CODE: DELEG4-40
+    """
+    c = env.c1
+    count = c.cb_server.opcounts[OP_CB_RECALL]
+    c.init_connection(b'pynfs%i_%s' % (os.getpid(), t.word()), cb_ident=0)
+
+    deleg_info, fh, stateid = _get_deleg(t, c, c.homedir + [t.word()],
+                                         funct, response)
+    res = c.close_file(t.word(), fh, stateid)
+    check(res, msg="Closing a file with a delegation held")
+    _cause_recall(t, env)
+    _verify_cb_occurred(t, c, count)
+
+@ported40
+def testManyReaddeleg(t, env, funct=_recall, response=NFS4_OK):
+    """Width test - recall many read delegations at once
+
+    Get many read delegation, then have conflicting open recall them.
+    Respond properly and send DELEGRETURN for each.
+
+    (The cb_server will first call funct, then respond with response)
+
+    FLAGS: delegations ported40
+    CODE: DELEG5-40
+    """
+    # XXX needs to use _get_deleg
+    count = 100 # Number of read delegations to grab
+    c = env.c1
+    c.init_connection(b'pynfs%i_%s' % (os.getpid(), t.word()), cb_ident=0)
+    cbids = []
+    fh, stateid = c.create_confirm(t.word(), access=OPEN4_SHARE_ACCESS_READ,
+                                   deny=OPEN4_SHARE_DENY_NONE,
+                                   attrs={FATTR4_MODE: 0o666})
+    for i in range(count):
+        c.init_connection(b'pynfs%i_%s_%i' % (os.getpid(), t.word(), i), cb_ident=0)
+        fh, stateid = c.open_confirm(t.word(), access=OPEN4_SHARE_ACCESS_READ,
+                                     deny=OPEN4_SHARE_DENY_NONE)
+
+        # Get a read delegation
+        res = c.open_file(t.word(), access=OPEN4_SHARE_ACCESS_READ,
+                          deny=OPEN4_SHARE_DENY_NONE,
+                          set_recall=True,
+                          recall_funct=funct, recall_return=response)
+        fh, stateid = c.confirm(t.word(), res)
+        deleg_info = res.resarray[-2].switch.switch.delegation
+        if deleg_info.delegation_type == OPEN_DELEGATE_READ:
+            cbids.append(c.cbid)
+    if not cbids:
+        t.pass_warn("Could not get any read delegations")
+    print("Got %i out of %i read delegations" % (len(cbids), count))
+    # Cause them to be recalled
+    fh2, stateid2 = _cause_recall(t, env)
+    miss_count = 0
+    for id in cbids:
+        res = c.cb_server.get_recall_res(id)
+        if res is None:
+            miss_count += 1
+        else:
+            check(res, msg="DELEGRETURN for cb_id=%i" % id)
+    if miss_count:
+        t.pass_warn("Recall never occurred for %i of %i read delegations" %
+                    (miss_count, len(cbids)))
+
+@ported40
+def testIgnoreDeleg(t, env, funct=_recall, response=NFS4_OK):
+    """Get a read delegation, and ignore it, then recall
+
+    Get read delegation, close the file, then do more open/closes/locks.
+    Finally have conflicting open recall it.
+    Respond properly and send DELEGRETURN.
+
+    (The cb_server will first call funct, then respond with response)
+
+    FLAGS: delegations ported40
+    CODE: DELEG7-40
+    """
+    c = env.c1
+    count = c.cb_server.opcounts[OP_CB_RECALL]
+    c.init_connection(b'pynfs%i_%s' % (os.getpid(), t.word()), cb_ident=0)
+    path = c.homedir + [t.word()]
+    deleg_info, fh, stateid = _get_deleg(t, c, path, funct, response)
+
+    # Close the file
+    res = c.close_file(t.word(), fh, stateid)
+    check(res, msg="Closing a file with a delegation held")
+
+    # Play with file some more
+    fh, stateid = c.open_confirm(b"NaughtyOwner", path,
+                                 access=OPEN4_SHARE_ACCESS_READ,
+                                 deny=OPEN4_SHARE_DENY_NONE)
+    res = c.lock_file(b"NaughtyOwner", fh, stateid, type=READ_LT)
+    check(res)
+    fh2, stateid2 = c.open_confirm(t.word(), access=OPEN4_SHARE_ACCESS_READ,
+                                   deny=OPEN4_SHARE_DENY_NONE)
+    res = c.unlock_file(1, fh, res.lockid)
+    check(res)
+
+    # Cause it to be recalled
+    _cause_recall(t, env)
+    _verify_cb_occurred(t, c, count)
+
+
+@ported40
+def testDelegShare(t, env, funct=_recall, response=NFS4_OK):
+    """Get a read delegation with share_deny_write, then try to recall
+
+    Get read delegation with share_deny_write, then see if a conflicting
+    write open recalls the delegation (it shouldn't).
+
+    FLAGS: delegations ported40
+    CODE: DELEG8-40
+    """
+    c = env.c1
+    c.init_connection(b'pynfs%i_%s' % (os.getpid(), t.word()), cb_ident=0)
+    _get_deleg(t, c, c.homedir + [t.word()], funct, response,
+               deny=OPEN4_SHARE_DENY_WRITE)
+
+    # Try conflicting write open
+    sleeptime = 5
+    while 1:
+        # need lock around this to prevent _recall from
+        # calling c.unpacker.reset while open is still unpacking
+        _lock.acquire()
+        res = c.open_file(b'newowner', c.homedir + [t.word()],
+                          access=OPEN4_SHARE_ACCESS_WRITE)
+        _lock.release()
+        if res.status in  [NFS4_OK, NFS4ERR_SHARE_DENIED]: break
+        check(res, [NFS4_OK, NFS4ERR_DELAY, NFS4ERR_SHARE_DENIED],
+                  "Open which causes recall")
+        env.sleep(sleeptime, 'Got NFS4ERR_DELAY on open')
+        sleeptime += 5
+        if sleeptime > 20:
+            sleeptime = 20
+    check(res, NFS4ERR_SHARE_DENIED)
+
+    # Verify cb did NOT occur
+    if funct is not None:
+        res = c.cb_server.get_recall_res(c.cbid)
+        if res is not None:
+            t.fail("Recall for callback_ident=%i occurred" % c.cbid)
+
+###################################
+
+@ported40
+def testWriteDeleg2(t, env):
+    """DELEGATION test
+
+    Get write delegation, then have conflicting open recall it.
+    Have callback server return OK, but client never sends DELEGRETURN.
+
+    FLAGS: writedelegations ported40
+    CODE: DELEG12
+    """
+    _write_deleg(t, env)
+
+@ported40
+def testWriteDeleg3b(t, env):
+    """DELEGATION test
+
+    Get write delegation, then have conflicting open recall it.
+    Have callback server return error.
+
+    FLAGS: writedelegations ported40
+    CODE: DELEG13b
+    """
+    _write_deleg(t, env, None, NFS4ERR_SERVERFAULT)
+
+@ported40
+def testWriteDeleg3c(t, env):
+    """DELEGATION test
+
+    Get write delegation, then have conflicting open recall it.
+    Have callback server return error.
+
+    FLAGS: writedelegations ported40
+    CODE: DELEG13c
+    """
+    _write_deleg(t, env, None, NFS4ERR_BADXDR)
+
+@ported40
+def testWriteDeleg3d(t, env):
+    """DELEGATION test
+
+    Get write delegation, then have conflicting open recall it.
+    Have callback server return error.
+
+    FLAGS: writedelegations ported40
+    CODE: DELEG13d
+    """
+    _write_deleg(t, env, None, NFS4ERR_BAD_STATEID)
+
+@ported40
+def testWriteDeleg3e(t, env):
+    """DELEGATION test
+
+    Get write delegation, then have conflicting open recall it.
+    Have callback server return error.
+
+    FLAGS: writedelegations ported40
+    CODE: DELEG13e
+    """
+    _write_deleg(t, env, None, NFS4ERR_BADHANDLE)
+
+@ported40
+def testClaimCur(t, env):
+    """DELEGATION test
+
+    Get read delegation, then have it recalled.  In the process
+    of returning, send some OPENs with CLAIM_DELEGATE_CUR
+
+    FLAGS: delegations ported40
+    CODE: DELEG14
+    """
+    c = env.c1
+    c.init_connection(b'pynfs%i_%s' % (os.getpid(), t.word()), cb_ident=0)
+
+    deleg_info, fh, stateid = _get_deleg(t, c, c.homedir + [t.word()],
+                                         None, NFS4_OK)
+
+    # Cause it to be recalled, and wait for cb_recall to finish
+    # FRED - this is problematic if server doesn't reply until
+    # it gets the DELEGRETURN
+    c2 = env.c2
+    c2.init_connection()
+    res = c2.open_file(b'newowner', c.homedir + [t.word()],
+                      access=OPEN4_SHARE_ACCESS_WRITE,
+                      deny=OPEN4_SHARE_DENY_NONE)
+    check(res, [NFS4_OK, NFS4ERR_DELAY], "Open which causes recall")
+    env.sleep(2, "Waiting for recall")
+
+    # Now send some opens
+    path = c.homedir + [t.word()]
+    res = c.open_file(b'owner1', path, access=OPEN4_SHARE_ACCESS_READ,
+                            claim_type=CLAIM_DELEGATE_CUR,
+                            deleg_stateid=deleg_info.read.stateid)
+    check(res)
+    ops = c.use_obj(path) + [op.delegreturn(deleg_info.read.stateid)]
+    res = c.compound(ops)
+    check(res)
+
+def _retry_conflicting_op(env, c, op, opname):
+    while 1:
+        _lock.acquire()
+        res = c.compound(op)
+        _lock.release()
+        if res.status == NFS4_OK: break
+        check(res, [NFS4_OK, NFS4ERR_DELAY],
+                            "%s which causes recall" % opname)
+        env.sleep(1, 'Got NFS4ERR_DELAY on %s' % opname)
+
+@ported40
+def testRemove(t, env):
+    """DELEGATION test
+
+    Get read delegation, then ensure REMOVE recalls it.
+    Respond properly and send DELEGRETURN.
+
+    FLAGS: delegations ported40
+    CODE: DELEG15a
+    """
+    c = env.c1
+    count = c.cb_server.opcounts[OP_CB_RECALL]
+    c.init_connection(b'pynfs%i_%s' % (os.getpid(), t.word()), cb_ident=0)
+    _get_deleg(t, c, c.homedir + [t.word()], _recall, NFS4_OK)
+    # NFSv4.1: the server knows from the session which client sends the
+    # REMOVE, and only the delegations of other clients conflict with
+    # it (RFC 8881 sections 10.2 and 18.26.4), so send the REMOVE with
+    # a new client ID.
+    cbid = c.cbid
+    c.init_connection()
+    ops = c.use_obj(c.homedir) + [op.remove(t.word())]
+    _retry_conflicting_op(env, c, ops, "remove")
+    _verify_cb_occurred(t, c, count, cbid)
+
+@ported40
+def testLink(t, env):
+    """DELEGATION test
+
+    Get read delegation, then ensure LINK recalls it.
+    Respond properly and send DELEGRETURN.
+
+    FLAGS: delegations ported40
+    CODE: DELEG15b
+    """
+    c = env.c1
+    count = c.cb_server.opcounts[OP_CB_RECALL]
+    c.init_connection(b'pynfs%i_%s' % (os.getpid(), t.word()), cb_ident=0)
+    _get_deleg(t, c, c.homedir + [t.word()], _recall, NFS4_OK)
+    # NFSv4.1: only "other clients" have to have their delegations
+    # recalled by a LINK (RFC 8881 section 18.9.4), so send the LINK
+    # with a new client ID.
+    cbid = c.cbid
+    c.init_connection()
+    ops = c.use_obj(c.homedir + [t.word()]) + [op.savefh()];
+    ops += c.use_obj(c.homedir) + [op.link(t.word() + b'.link')];
+    _retry_conflicting_op(env, c, ops, "link")
+    _verify_cb_occurred(t, c, count, cbid)
+
+@ported40
+def testRename(t, env):
+    """DELEGATION test
+
+    Get read delegation, then ensure RENAME recalls it.
+    Respond properly and send DELEGRETURN.
+
+    FLAGS: delegations ported40
+    CODE: DELEG15c
+    """
+    c = env.c1
+    count = c.cb_server.opcounts[OP_CB_RECALL]
+    c.init_connection(b'pynfs%i_%s' % (os.getpid(), t.word()), cb_ident=0)
+    _get_deleg(t, c, c.homedir + [t.word()], _recall, NFS4_OK)
+    # NFSv4.1: a RENAME recalls delegations "held by clients other than
+    # the one doing the RENAME" (RFC 8881 section 18.26.4), so send the
+    # RENAME with a new client ID.
+    cbid = c.cbid
+    c.init_connection()
+    ops = c.use_obj(c.homedir) + [op.savefh()];
+    ops += c.use_obj(c.homedir) + [op.rename(t.word(), t.word() + b'.rename')]
+    _retry_conflicting_op(env, c, ops, "rename")
+    _verify_cb_occurred(t, c, count, cbid)
+
+@ported40
+def testRenameOver(t, env):
+    """DELEGATION test
+
+    Get read delegation, then ensure RENAME of other file over it recalls it.
+    Respond properly and send DELEGRETURN.
+
+    FLAGS: delegations ported40
+    CODE: DELEG15d
+    """
+    c = env.c1
+    count = c.cb_server.opcounts[OP_CB_RECALL]
+    c.init_connection(b'pynfs%i_%s' % (os.getpid(), t.word()), cb_ident=0)
+    res = c.create_file(t.word(), c.homedir + [t.word()])
+    check(res)
+    _get_deleg(t, c, c.homedir + [t.word() + b'.rename'], _recall, NFS4_OK)
+    # NFSv4.1: a RENAME recalls delegations "held by clients other than
+    # the one doing the RENAME" (RFC 8881 section 18.26.4), so send the
+    # RENAME with a new client ID.
+    cbid = c.cbid
+    c.init_connection()
+    ops = c.use_obj(c.homedir) + [op.savefh()];
+    ops += c.use_obj(c.homedir) + [op.rename(t.word(), t.word() + b'.rename')]
+    _retry_conflicting_op(env, c, ops, "rename")
+    _verify_cb_occurred(t, c, count, cbid)
+
+def _listToPath(components):
+    return b'/'+b'/'.join(components)
+
+@ported40
+def testServerRemove(t, env):
+    """DELEGATION test
+
+    Get read delegation, then ensure removing the file on the server
+    recalls it.  Respond properly and send DELEGRETURN.
+
+    FLAGS: delegations ported40
+    CODE: DELEG16
+    """
+    c = env.c1
+    count = c.cb_server.opcounts[OP_CB_RECALL]
+    c.init_connection(b'pynfs%i_%s' % (os.getpid(), t.word()), cb_ident=0)
+    _get_deleg(t, c, c.homedir + [t.word()], _recall, NFS4_OK)
+    env.serverhelper(b"unlink " + _listToPath(c.homedir + [t.word()]))
+    _verify_cb_occurred(t, c, count)
+
+@ported40
+def testServerRenameSource(t, env):
+    """DELEGATION test
+
+    Get read delegation, then ensure renaming the file on the server
+    recalls it.  Respond properly and send DELEGRETURN.
+
+    FLAGS: delegations ported40
+    CODE: DELEG17
+    """
+    c = env.c1
+    count = c.cb_server.opcounts[OP_CB_RECALL]
+    c.init_connection(b'pynfs%i_%s' % (os.getpid(), t.word()), cb_ident=0)
+    _get_deleg(t, c, c.homedir + [t.word()], _recall, NFS4_OK)
+    env.serverhelper(b"rename " + _listToPath(c.homedir + [t.word()]) + b" "
+                               + _listToPath(c.homedir + [t.word() + b"-2"]))
+    _verify_cb_occurred(t, c, count)
+
+
+@ported40
+def testServerRenameTarget(t, env):
+    """DELEGATION test
+
+    Get read delegation, then ensure renaming over the file on the server
+    recalls it.  Respond properly and send DELEGRETURN.
+
+    FLAGS: delegations ported40
+    CODE: DELEG18
+    """
+    c = env.c1
+    count = c.cb_server.opcounts[OP_CB_RECALL]
+    c.init_connection(b'pynfs%i_%s' % (os.getpid(), t.word()), cb_ident=0)
+    c.create_confirm(t.word(), path=c.homedir + [t.word() + b'-2'])
+    _get_deleg(t, c, c.homedir + [t.word()], _recall, NFS4_OK)
+    env.serverhelper(b"rename " + _listToPath(c.homedir + [t.word() + b"-2"])
+                                + b" "
+                                + _listToPath(c.homedir + [t.word()]))
+    _verify_cb_occurred(t, c, count)
+
+@ported40
+def testServerLink(t, env):
+    """DELEGATION test
+
+    Get read delegation, then ensure adding a link to the file on the server
+    recalls it.  Respond properly and send DELEGRETURN.
+
+    FLAGS: delegations ported40
+    CODE: DELEG19
+    """
+    c = env.c1
+    count = c.cb_server.opcounts[OP_CB_RECALL]
+    c.init_connection(b'pynfs%i_%s' % (os.getpid(), t.word()), cb_ident=0)
+    c.create_confirm(t.word(), path=c.homedir + [t.word() + b'-2'])
+    _get_deleg(t, c, c.homedir + [t.word()], _recall, NFS4_OK)
+    env.serverhelper(b"link " + _listToPath(c.homedir + [t.word()]) + b" "
+                               + _listToPath(c.homedir + [t.word() + b"-link"]))
+    _verify_cb_occurred(t, c, count)
+
+@ported40
+def testServerChmod(t, env):
+    """DELEGATION test
+
+    Get read delegation, then ensure changing mode bits on the server
+    recalls it.  Respond properly and send DELEGRETURN.
+
+    FLAGS: delegations ported40
+    CODE: DELEG20
+    """
+    c = env.c1
+    count = c.cb_server.opcounts[OP_CB_RECALL]
+    c.init_connection(b'pynfs%i_%s' % (os.getpid(), t.word()), cb_ident=0)
+    c.create_confirm(t.word(), path=c.homedir + [t.word() + b'-2'])
+    _get_deleg(t, c, c.homedir + [t.word()], _recall, NFS4_OK)
+    env.serverhelper(b"chmod 0777 " + _listToPath(c.homedir + [t.word()]))
+    _verify_cb_occurred(t, c, count)
+
+@ported40
+def testServerSelfConflict(t, env):
+    """DELEGATION test
+
+    Get a read delegation, then do a write open from the same client.
+    It should not conflict with the read delegation.
+
+    FLAGS: delegations ported40
+    CODE: DELEG21
+    """
+    c = env.c1
+    count = c.cb_server.opcounts[OP_CB_RECALL]
+    c.init_connection(b'pynfs%i_%s' % (os.getpid(), t.word()), cb_ident=0)
+    deleg_info, fh, stateid = _get_deleg(t, c, c.homedir + [t.word()], None, NFS4_OK)
+
+    sleeptime = 1
+    while 1:
+        # need lock around this to prevent _recall from
+        # calling c.unpacker.reset while open is still unpacking
+        _lock.acquire()
+        res = c.open_file(b'newowner', c.homedir + [t.word()],
+                          access=OPEN4_SHARE_ACCESS_WRITE,
+                          deny=OPEN4_SHARE_DENY_NONE)
+        _lock.release()
+        if res.status == NFS4_OK: break
+        check(res, [NFS4_OK, NFS4ERR_DELAY], "Open which causes recall")
+        env.sleep(sleeptime, 'Got NFS4ERR_DELAY on open')
+    c.confirm(b'newowner', res)
+    res = c.compound([op.putfh(fh), op.delegreturn(deleg_info.read.stateid)])
+    check(res)
+    res = c.close_file(t.word(), fh, stateid)
+    check(res)
+    newcount = c.cb_server.opcounts[OP_CB_RECALL]
+    # Same as the 4.0 original.  pynfs takes the strictest reading here.
+    # RFC 8881 section 10.4 asks for a recall when another client sends a
+    # conflicting OPEN, and section 10.2 lets the server recall a
+    # delegation whenever it wants.  Neither says a recall for the
+    # holder's own OPEN is wrong.
+    if newcount > count:
+        t.fail("Unnecessary delegation recall")
+
+@ported40
+def testServerSelfConflict2(t,env):
+    """DELEGATION test
+
+    Test that we can still get a delegation even when we have the
+    file open for write from the same client.
+
+    FLAGS: delegations ported40
+    CODE: DELEG22
+    """
+    c = env.c1
+    c.init_connection(b'pynfs%i_%s' % (os.getpid(), t.word()), cb_ident=0)
+    time.sleep(0.5)
+    res = c.create_file(t.word(), c.homedir+[t.word()],
+                        access = OPEN4_SHARE_ACCESS_BOTH,
+                        deny = OPEN4_SHARE_DENY_NONE)
+    check(res)
+    fh, stateid = c.confirm(t.word(), res)
+    deleg_info = res.resarray[-2].switch.switch.delegation
+    if deleg_info.delegation_type != OPEN_DELEGATE_NONE:
+        return
+    res = c.open_file(t.word(), c.homedir+[t.word()],
+                        access=OPEN4_SHARE_ACCESS_BOTH,
+                        deny = OPEN4_SHARE_DENY_NONE)
+    check(res)
+    fh, stateid = c.confirm(t.word(), res)
+    deleg_info = res.resarray[-2].switch.switch.delegation
+    # Same as the 4.0 original, which also fails here.  pynfs takes the
+    # strictest reading.  RFC 8881 section 18.16.3 lets the server decide
+    # whether to grant a delegation, so a refusal is not an error.  The
+    # 4.0 helpers (_get_deleg and DELEG5) use pass_warn for this case.
+    if deleg_info.delegation_type == OPEN_DELEGATE_NONE:
+        t.fail("Could not get delegation")
