@@ -25,6 +25,7 @@ __all__ = ["st_exchange_id.py", # draft 21
            "st_locku.py",
            "st_lockt.py",
            "st_lock.py",
+           "st_spoof.py",
            "st_readlink.py",
            "st_remove.py",
            "st_link.py",
