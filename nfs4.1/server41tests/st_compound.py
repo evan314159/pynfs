@@ -4,6 +4,8 @@ op = nfs_ops.NFS4ops()
 from .environment import check, fail, get_invalid_utf8strings
 from xdrdef.nfs4_type import *
 from rpc.rpc import RPCAcceptError, GARBAGE_ARGS, RPCTimeout
+from rpc.rpc import RPCError
+from .compat40 import ported40
 from nfs4lib import NFS4Error, hash_oids, encrypt_oids, FancyNFS4Packer
 
 def _simple_ops(t, env):
@@ -123,3 +125,53 @@ def testUndefined(t, env):
                 pass
             else:
                 t.fail('RPCError')
+
+# Tests ported from nfs4.0/servertests/st_compound.py.  The tests keep their
+# 4.0 codes, carry the ported40 flag, and run over NFSv4.1 sessions
+# through compat40.
+
+@ported40
+def testBadTags40(t, env):
+    """COMPOUND with invalid utf8 tags
+
+    FLAGS: compound utf8 ganesha ported40
+    CODE: COMP3-40
+    """
+    c = env.c1
+    for tag in get_invalid_utf8strings():
+        res = c.compound([op.putrootfh()], tag)
+        check(res, NFS4ERR_INVAL, "Compound with invalid utf8 tag %s" %
+              repr(tag))
+        if res.tag != tag:
+            t.fail("Returned tag %s does not equal sent tag %s" %
+                   (repr(res.tag), repr(tag)))
+
+@ported40
+def testLongCompound(t, env):
+    """COMPOUND with very long argarray
+
+    FLAGS: compound all ported40
+    CODE: COMP6
+    """
+    c = env.c1
+    baseops = [op.putrootfh(), op.getfh(), c.getattr([FATTR4_SIZE])]
+    step = 50
+    count = 0
+    try:
+        while 1:
+            count += step
+            res = c.compound(baseops * count)
+            # NFSv4.1 has no NFS4ERR_RESOURCE.  A COMPOUND beyond the
+            # session's limits gets NFS4ERR_TOO_MANY_OPS, NFS4ERR_REQ_TOO_BIG
+            # or NFS4ERR_REP_TOO_BIG (RFC 8881 sections 2.10.6.4, 15.1.3.11
+            # and 16.2.3 Table 15).
+            check(res, [NFS4_OK] + _TOO_BIG,
+                      "COMPOUND with len=%i argarry" % (3*count))
+            if res.status in _TOO_BIG:
+                return
+    except RPCError as e:
+        t.fail("COMPOUND with len=%i argarry got %s, "
+               "expected NFS4ERR_TOO_MANY_OPS, NFS4ERR_REQ_TOO_BIG or "
+               "NFS4ERR_REP_TOO_BIG" % (3*count, e))
+
+_TOO_BIG = [NFS4ERR_TOO_MANY_OPS, NFS4ERR_REQ_TOO_BIG, NFS4ERR_REP_TOO_BIG]
