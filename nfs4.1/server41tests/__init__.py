@@ -17,6 +17,8 @@ __all__ = ["st_exchange_id.py", # draft 21
            "st_write.py",
            "st_read.py",
            "st_commit.py",
+           "st_opendowngrade.py",
+           "st_close.py",
            "st_fslocations.py",
            "st_readdir.py",
            "st_readlink.py",
