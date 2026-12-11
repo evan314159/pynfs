@@ -585,12 +585,18 @@ class SessionRecord(object):
         return res
 
     def update_seq_state(self, res, slot):
+        if not res.resarray:
+            # COMPOUND can return zero operations, for example with
+            # NFS4ERR_MINOR_VERS_MISMATCH or NFS4ERR_BADXDR (RFC 8881
+            # section 16.2.4). SEQUENCE did not run, so the slot is
+            # unchanged.
+            return res
         seq_res = res.resarray[0]
         slot.finish_call(seq_res)
         return res
 
     def remove_seq_op(self, res):
-        if res.resarray[0].sr_status == NFS4_OK:
+        if res.resarray and res.resarray[0].sr_status == NFS4_OK:
             # STUB - do some checks
             res.resarray = res.resarray[1:]
         return res
