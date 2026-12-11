@@ -13,6 +13,7 @@ __all__ = ["st_exchange_id.py", # draft 21
            "st_delegation.py",
            "st_verify.py",
            "st_nverify.py",
+           "st_stateid.py",
            "st_setattr.py",
            "st_write.py",
            "st_read.py",

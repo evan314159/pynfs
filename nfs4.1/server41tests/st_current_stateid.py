@@ -212,3 +212,51 @@ def testOpenSaveFHLookupRestoreFHClose(t, env):
     fh = res.resarray[-1].object
     res = sess1.compound(open_op + [op.savefh(), op.putfh(fh), op.restorefh(), op.close(0, current_stateid)])
     check(res)
+
+def testLockReadAnonLocku(t, env):
+    """test current state id processing by having LOCK, READ with the
+       anonymous stateid and LOCKU in a single compound
+
+    READ takes a stateid but returns none, so it must not change the
+    current stateid (RFC 8881 section 16.2.3.1.2), and LOCKU gets the
+    lock stateid that LOCK returned.
+
+    FLAGS: currentstateid all
+    CODE: CSID11
+    """
+    sess1 = env.c1.new_client_session(env.testname(t))
+
+    res = create_file(sess1, env.testname(t))
+    check(res)
+    fh = res.resarray[-1].object
+    stateid = res.resarray[-2].stateid
+
+    open_to_lock_owner = open_to_lock_owner4(0, stateid, 0, lock_owner4(0, b"lock1"))
+    lock_owner = locker4(open_owner=open_to_lock_owner, new_lock_owner=True)
+    ops = [op.putfh(fh),
+           op.lock(READ_LT, False, 0, NFS4_UINT64_MAX, lock_owner),
+           op.read(env.stateid0, 0, 10),
+           op.locku(READ_LT, 0, current_stateid, 0, NFS4_UINT64_MAX)]
+    res = sess1.compound(ops)
+    check(res, NFS4_OK)
+    res = close_file(sess1, fh, stateid=stateid)
+    check(res)
+
+def testOpenSetattrAnonClose(t, env):
+    """test current state id processing by having OPEN, SETATTR with the
+       anonymous stateid and CLOSE in a single compound
+
+    SETATTR takes a stateid but returns none, so it must not change the
+    current stateid (RFC 8881 section 16.2.3.1.2), and CLOSE gets the
+    open stateid that OPEN returned.
+
+    FLAGS: currentstateid all
+    CODE: CSID12
+    """
+    sess1 = env.c1.new_client_session(env.testname(t))
+
+    open_op = open_create_file_op(sess1, env.testname(t), open_create=OPEN4_CREATE)
+    res = sess1.compound(open_op +
+                         [op.setattr(env.stateid0, {FATTR4_SIZE: 0}),
+                          op.close(0, current_stateid)])
+    check(res, NFS4_OK)
