@@ -61,8 +61,8 @@ class Environment(testmod.Environment):
         AttrInfo('unique_handles', 'rm', False),
         AttrInfo('lease_time', 'rm', 0),
         AttrInfo('rdattr_error', 'rm', 0),
-        AttrInfo('filehandle', 'rm', 'nonsense'),
-        AttrInfo('acl', 'rw', [nfsace4(0,0,0,'EVERYONE@')]),
+        AttrInfo('filehandle', 'rm', b'nonsense'),
+        AttrInfo('acl', 'rw', [nfsace4(0,0,0,b'EVERYONE@')]),
         AttrInfo('aclsupport', 'r', 0),
         AttrInfo('archive', 'rw', False),
         AttrInfo('cansettime', 'r', False),
@@ -75,7 +75,7 @@ class Environment(testmod.Environment):
         AttrInfo('files_total', 'r', 0),
         # FRED - packer did not complain about missing [] about server
         AttrInfo('fs_locations', 'r',
-                 fs_locations4('root',[fs_location4(['server'],'path')])),
+                 fs_locations4([b'root'],[fs_location4([b'server'],[b'path'])])),
         AttrInfo('hidden', 'rw', False),
         AttrInfo('homogeneous', 'r', False),
         AttrInfo('maxfilesize', 'r', 0),
@@ -83,12 +83,12 @@ class Environment(testmod.Environment):
         AttrInfo('maxname', 'r', 0),
         AttrInfo('maxread', 'r', 0),
         AttrInfo('maxwrite', 'r', 0),
-        AttrInfo('mimetype', 'rw', 'nonsense'),
+        AttrInfo('mimetype', 'rw', b'nonsense'),
         AttrInfo('mode', 'rw', 0),
         AttrInfo('no_trunc', 'r', False),
         AttrInfo('numlinks', 'r', 0),
-        AttrInfo('owner', 'rw', 'nonsense'),
-        AttrInfo('owner_group', 'rw', 'nonsense'),
+        AttrInfo('owner', 'rw', b'nonsense'),
+        AttrInfo('owner_group', 'rw', b'nonsense'),
         AttrInfo('quota_avail_hard', 'r', 0),
         AttrInfo('quota_avail_soft', 'r', 0),
         AttrInfo('quota_used', 'r', 0),
@@ -110,7 +110,7 @@ class Environment(testmod.Environment):
         AttrInfo('xattr_support', 'r', False),
         AttrInfo('time_deleg_access', 'r', nfstime4(0, 0)),
         AttrInfo('time_deleg_modify', 'r', nfstime4(0, 0)),
-        AttrInfo('open_arguments', 'r', open_arguments4()),
+        AttrInfo('open_arguments', 'r', open_arguments4([], [], [], [], [])),
         ]
 
     home = property(lambda s: use_obj(s.opts.home))
@@ -414,14 +414,16 @@ def makeStaleId(stateid):
 
     NOTE this looks into server opaque data, thus is very specific
     to the CITI linux server.  All tests which use this function have
-    the flag 'staleid'
+    the flag 'staleid'. This is also valid for Ganesha (and probably
+    other server implementations, putting a 32 bit epoch into the
+    first 32 bits of the stateid is the easiest way to detect stale
+    stateid after reboot).
     """
-    boottime = stateid.other[0:4]
-    if ord(boottime[0]):
-        staletime = "\0" + boottime[1:4]
-    else:
-        staletime = "a" + boottime[1:4]
-    stale = stateid4(stateid.seqid , staletime+"\0\0\0\0\0\0\0\0")
+    # The first 4 bytes of the linux stateid correspond to a time.
+    # Choose a value older than any reasonable time, without
+    # risking the chance of conflict with the zero-stateid.
+    staletime = b"\0\0\0\1"
+    stale = stateid4(stateid.seqid , staletime+b"\0\0\0\0\0\0\0\0")
     return stale
 
 def makeBadID(stateid):
@@ -433,7 +435,23 @@ def makeBadID(stateid):
     """
 
     boottime = stateid.other[0:4]
-    bad = stateid4(stateid.seqid , boottime+"\0\0\0\0\0\0\0\0")
+    bad = stateid4(stateid.seqid , boottime+b"\07\07\07\07\07\07\07\07")
+    return bad
+
+def makeBadIDganesha(stateid):
+    """Given a good stateid, makes it bad
+
+    NOTE this looks into server opaque data, thus is very specific
+    to the Ganesha server.  All tests which use this function have
+    the flag 'ganesha'
+    """
+
+    # Ganesha encodes the clientid into the first 64 bits of the 96 bit
+    # other field, and then a 32 bit counter. We set that counter to 0
+    # to simulate a bad stateid.
+
+    clientid = stateid.other[0:8]
+    bad = stateid4(stateid.seqid , clientid+b"\0\0\0\0")
     return bad
 
 def compareTimes(time1, time2):
